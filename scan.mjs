@@ -1,0 +1,88 @@
+// chess.on avto-ban skaneri: yangi reytingli partiyalarni Stockfish bilan tahlil qilib, aniqlikni botga yuboradi.
+// Tahlil kodi va dvigatel saytning o'zidan olinadi (analiz.js + Stockfish 17.1 lite) — aniqlik o'yin sahifasidagi bilan bir xil.
+//   GitHub Actions (har soat): .github/workflows/scan.yml, sirlar SCAN_URL va SCAN_KEY
+//   Lokal:  SCAN_URL=http://127.0.0.1:8787 SCAN_KEY=... node tools/scan/scan.mjs
+import { writeFileSync, mkdirSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import vm from 'node:vm';
+
+const BASE = String(process.env.SCAN_URL || '').replace(/\/$/, '');
+const KEY = process.env.SCAN_KEY || '';
+const DEPTH = Number(process.env.SCAN_DEPTH || 14);
+const MOVETIME = Number(process.env.SCAN_MOVETIME || 400);
+const BUDGET = Number(process.env.SCAN_MINUTES || 10) * 60e3; // GitHub daqiqalarini tejash uchun bitta ishga tushish chegarasi
+const BATCH = 5;
+const ENGINE = 'stockfish-17.1-lite-single-03e3232';
+if (!BASE || !KEY) { console.error('SCAN_URL va SCAN_KEY kerak'); process.exit(1); }
+const t0 = Date.now();
+
+async function get(path, bin) {
+  const r = await fetch(BASE + path);
+  if (!r.ok) throw new Error(`${path}: ${r.status}`);
+  return bin ? Buffer.from(await r.arrayBuffer()) : r.text();
+}
+async function api(path, body) {
+  const r = await fetch(`${BASE}/api/scan/${path}`, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'X-Scan-Key': KEY, 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!r.ok) throw new Error(`${path}: ${r.status} ${await r.text()}`);
+  return r.json();
+}
+
+globalThis.window = globalThis;
+vm.runInThisContext(await get('/common/lib/chess.js'));
+vm.runInThisContext(await get('/play/analiz.js'));
+const Chess = vm.runInThisContext('Chess');
+const { Analiz } = globalThis;
+const dir = join(tmpdir(), 'chesson_scan');
+mkdirSync(dir, { recursive: true });
+writeFileSync(join(dir, 'sf.cjs'), await get(`/engine/${ENGINE}.js`, true));
+writeFileSync(join(dir, 'sf.wasm'), await get(`/engine/${ENGINE}.wasm`, true));
+
+function engine() {
+  const p = spawn(process.execPath, [join(dir, 'sf.cjs')], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let cb = null, buf = '';
+  p.stdout.on('data', (d) => {
+    buf += d.toString();
+    const parts = buf.split('\n');
+    buf = parts.pop();
+    for (const l of parts) if (cb) cb(l);
+  });
+  return new Analiz.Engine({ send: (c) => p.stdin.write(c + '\n'), onLine: (f) => { cb = f; }, terminate: () => p.kill() });
+}
+
+const num = (x) => typeof x === 'number' && Number.isFinite(x);
+const seen = new Set();
+let total = 0;
+while (Date.now() - t0 < BUDGET) {
+  const { games } = await api(`queue?n=${BATCH}`);
+  const todo = games.filter((g) => !seen.has(g.id));
+  if (!todo.length) break;
+  const results = [], skip = [];
+  for (const g of todo) {
+    seen.add(g.id);
+    const c = new Chess();
+    const uci = c.load_pgn(g.pgn || '') ? c.history({ verbose: true }).map((m) => m.from + m.to + (m.promotion || '')) : [];
+    if (uci.length < 2) { skip.push(g.id); continue; }
+    const eng = engine();
+    try {
+      const res = await Analiz.analyzeGame(eng, uci, { depth: DEPTH, movetime: MOVETIME });
+      if (num(res.accuracy.w) && num(res.accuracy.b)) results.push({ id: g.id, acc_w: res.accuracy.w, acc_b: res.accuracy.b, ply: uci.length });
+      else skip.push(g.id);
+    } catch (e) {
+      console.error(g.id, e);
+      skip.push(g.id);
+    } finally {
+      eng.quit();
+    }
+  }
+  const r = await api('result', { results, skip });
+  total += results.length;
+  console.log(`${new Date().toISOString()} tahlil: ${results.length}, o'tkazildi: ${skip.length}, avto-ban topdi: ${r.flagged}`);
+}
+if (!total) await api('result', { results: [], skip: [] }); // navbat bo'sh bo'lsa ham — haftalik hisobot vaqtini tekshirsin
+console.log(`tugadi: ${total} partiya, ${((Date.now() - t0) / 1000).toFixed(0)} s`);
