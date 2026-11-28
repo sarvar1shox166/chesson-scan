@@ -1,0 +1,28 @@
+name: chess.on avto-ban skaneri
+on:
+  schedule:
+    - cron: '7 * * * *'   # har soatda
+  workflow_dispatch:
+concurrency:
+  group: scan
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # GitHub ochiq repo'da 60 kun faollik bo'lmasa jadvalni o'chiradi — har safar qayta yoqib qo'yamiz
+      - run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/scan.yml/enable" || true
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scan.mjs
+        env:
+          SCAN_URL: ${{ secrets.SCAN_URL }}
+          SCAN_KEY: ${{ secrets.SCAN_KEY }}
