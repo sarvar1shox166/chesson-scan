@@ -1,8 +1,8 @@
 // chess.on avto-ban skaneri: yangi reytingli partiyalarni Stockfish bilan tahlil qilib, aniqlikni botga yuboradi.
 // Tahlil kodi va dvigatel saytning o'zidan olinadi (analiz.js + Stockfish 17.1 lite) — aniqlik o'yin sahifasidagi bilan bir xil.
-//   GitHub Actions (har soat): .github/workflows/scan.yml, sirlar SCAN_URL va SCAN_KEY
+//   GitHub Actions: .github/workflows/scan.yml (jadval + bot uyg'otadi; navbat tugamasa o'zini qayta ishga tushiradi), sirlar SCAN_URL va SCAN_KEY
 //   Lokal:  SCAN_URL=http://127.0.0.1:8787 SCAN_KEY=... node tools/scan/scan.mjs
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdirSync, appendFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,8 +12,9 @@ const BASE = String(process.env.SCAN_URL || '').replace(/\/$/, '');
 const KEY = process.env.SCAN_KEY || '';
 const DEPTH = Number(process.env.SCAN_DEPTH || 14);
 const MOVETIME = Number(process.env.SCAN_MOVETIME || 400);
-const BUDGET = Number(process.env.SCAN_MINUTES || 10) * 60e3; // GitHub daqiqalarini tejash uchun bitta ishga tushish chegarasi
-const BATCH = 5;
+const BUDGET = Number(process.env.SCAN_MINUTES || 10) * 60e3; // bitta ishga tushish chegarasi (GitHub'da 45)
+const CONC = Number(process.env.SCAN_CONC || 4);               // parallel dvigatellar (GitHub runner — 4 yadro)
+const BATCH = 2 * CONC;
 const ENGINE = 'stockfish-17.1-lite-single-03e3232';
 if (!BASE || !KEY) { console.error('SCAN_URL va SCAN_KEY kerak'); process.exit(1); }
 const t0 = Date.now();
@@ -56,33 +57,39 @@ function engine() {
 }
 
 const num = (x) => typeof x === 'number' && Number.isFinite(x);
+async function one(g) {
+  const c = new Chess();
+  const uci = c.load_pgn(g.pgn || '') ? c.history({ verbose: true }).map((m) => m.from + m.to + (m.promotion || '')) : [];
+  if (uci.length < 2) return null;
+  const eng = engine();
+  try {
+    const res = await Analiz.analyzeGame(eng, uci, { depth: DEPTH, movetime: MOVETIME });
+    return num(res.accuracy.w) && num(res.accuracy.b) ? { id: g.id, acc_w: res.accuracy.w, acc_b: res.accuracy.b, ply: uci.length } : null;
+  } catch (e) {
+    console.error(g.id, e);
+    return null;
+  } finally {
+    eng.quit();
+  }
+}
+
 const seen = new Set();
-let total = 0;
-while (Date.now() - t0 < BUDGET) {
+let total = 0, more = false;
+for (;;) {
+  if (Date.now() - t0 >= BUDGET) { more = true; break; }
   const { games } = await api(`queue?n=${BATCH}`);
   const todo = games.filter((g) => !seen.has(g.id));
   if (!todo.length) break;
   const results = [], skip = [];
-  for (const g of todo) {
-    seen.add(g.id);
-    const c = new Chess();
-    const uci = c.load_pgn(g.pgn || '') ? c.history({ verbose: true }).map((m) => m.from + m.to + (m.promotion || '')) : [];
-    if (uci.length < 2) { skip.push(g.id); continue; }
-    const eng = engine();
-    try {
-      const res = await Analiz.analyzeGame(eng, uci, { depth: DEPTH, movetime: MOVETIME });
-      if (num(res.accuracy.w) && num(res.accuracy.b)) results.push({ id: g.id, acc_w: res.accuracy.w, acc_b: res.accuracy.b, ply: uci.length });
-      else skip.push(g.id);
-    } catch (e) {
-      console.error(g.id, e);
-      skip.push(g.id);
-    } finally {
-      eng.quit();
-    }
+  for (let i = 0; i < todo.length; i += CONC) {
+    const part = todo.slice(i, i + CONC);
+    part.forEach((g) => seen.add(g.id));
+    (await Promise.all(part.map(one))).forEach((r, k) => (r ? results.push(r) : skip.push(part[k].id)));
   }
   const r = await api('result', { results, skip });
   total += results.length;
-  console.log(`${new Date().toISOString()} tahlil: ${results.length}, o'tkazildi: ${skip.length}, avto-ban topdi: ${r.flagged}`);
+  console.log(`${new Date().toISOString()} tahlil: ${results.length}, o'tkazildi: ${skip.length}, ban: ${r.flagged}, sariq: ${r.yellow}, shikoyat yopildi: ${r.closed}`);
 }
-if (!total) await api('result', { results: [], skip: [] }); // navbat bo'sh bo'lsa ham — haftalik hisobot vaqtini tekshirsin
-console.log(`tugadi: ${total} partiya, ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+// navbat tugamadi — workflow o'zini qayta ishga tushiradi (scan.yml «more»)
+if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `more=${more ? 1 : 0}\n`);
+console.log(`tugadi: ${total} partiya, ${((Date.now() - t0) / 1000).toFixed(0)} s${more ? ', navbat hali bor' : ''}`);
