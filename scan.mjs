@@ -12,6 +12,9 @@ const BASE = String(process.env.SCAN_URL || '').replace(/\/$/, '');
 const KEY = process.env.SCAN_KEY || '';
 const DEPTH = Number(process.env.SCAN_DEPTH || 14);
 const MOVETIME = Number(process.env.SCAN_MOVETIME || 400);
+// chess.on turnirlari va shikoyat qilingan partiyalar (navbatda deep=1) — chuqurroq: aniqlik bahosi ishonchliroq
+const DEEP = Number(process.env.SCAN_DEEP_DEPTH || 18);
+const DEEP_MOVETIME = Number(process.env.SCAN_DEEP_MOVETIME || 1000);
 const BUDGET = Number(process.env.SCAN_MINUTES || 10) * 60e3; // bitta ishga tushish chegarasi (GitHub'da 45)
 const CONC = Number(process.env.SCAN_CONC || 4);               // parallel dvigatellar (GitHub runner — 4 yadro)
 const BATCH = 2 * CONC;
@@ -63,7 +66,7 @@ async function one(g) {
   if (uci.length < 2) return null;
   const eng = engine();
   try {
-    const res = await Analiz.analyzeGame(eng, uci, { depth: DEPTH, movetime: MOVETIME });
+    const res = await Analiz.analyzeGame(eng, uci, g.deep ? { depth: DEEP, movetime: DEEP_MOVETIME } : { depth: DEPTH, movetime: MOVETIME });
     return num(res.accuracy.w) && num(res.accuracy.b) ? { id: g.id, acc_w: res.accuracy.w, acc_b: res.accuracy.b, ply: uci.length } : null;
   } catch (e) {
     console.error(g.id, e);
